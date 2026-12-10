@@ -80,10 +80,23 @@ def create_recipe(recipe: RecipeIn):
 
 
 @app.get("/recipes")
-def list_recipes():
+def list_recipes(tag: str | None = None):
+    # Tags live in a JSON-list column, so we filter in Python after loading: exact
+    # whole-tag comparison (no LIKE/substring pitfalls), casefolded and stripped,
+    # and no SQL string building at all. Fine at this app's scale.
+    wanted = None
+    if tag is not None:
+        wanted = tag.strip().casefold()
+        if not wanted:
+            raise HTTPException(status_code=400, detail="tag must not be empty")
     with closing(get_db()) as conn:
         rows = conn.execute("SELECT * FROM recipes ORDER BY id").fetchall()
-    return [_row_to_recipe(r) for r in rows]
+    recipes = [_row_to_recipe(r) for r in rows]
+    if wanted is not None:
+        recipes = [
+            rec for rec in recipes if wanted in {t.strip().casefold() for t in rec["tags"]}
+        ]
+    return recipes
 
 
 @app.get("/recipes/{recipe_id}")

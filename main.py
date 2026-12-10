@@ -93,3 +93,52 @@ def get_recipe(recipe_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="unknown recipe")
     return _row_to_recipe(row)
+
+
+def _parse_ids(raw: str | None) -> list[int]:
+    """Parse "1, 2,3" into unique ints in first-seen order.
+
+    Strict policy: a missing/blank value or ANY empty or non-integer segment
+    (e.g. "1,,2", "a,b", "-1") is malformed -> 400. Duplicate ids are collapsed.
+    """
+    if raw is None or not raw.strip():
+        raise HTTPException(status_code=400, detail="ids is required, e.g. ids=1,2,3")
+    ids: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part.isascii() or not part.isdigit():
+            raise HTTPException(
+                status_code=400,
+                detail=f"malformed ids: {part!r} is not a non-negative integer (expected e.g. ids=1,2,3)",
+            )
+        n = int(part)
+        if n not in ids:
+            ids.append(n)
+    return ids
+
+
+@app.get("/shopping-list")
+def shopping_list(ids: str | None = None):
+    recipe_ids = _parse_ids(ids)
+    placeholders = ",".join("?" * len(recipe_ids))
+    with closing(get_db()) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM recipes WHERE id IN ({placeholders})", recipe_ids
+        ).fetchall()
+    by_id = {r["id"]: _row_to_recipe(r) for r in rows}
+    missing = [i for i in recipe_ids if i not in by_id]
+    if missing:
+        raise HTTPException(
+            status_code=404,
+            detail="unknown recipe id(s): " + ", ".join(str(i) for i in missing),
+        )
+    seen: set[str] = set()
+    items: list[str] = []
+    for rid in recipe_ids:
+        for ing in by_id[rid]["ingredients"]:
+            name = ing.strip()
+            key = name.lower()
+            if name and key not in seen:
+                seen.add(key)
+                items.append(name)
+    return {"recipe_ids": recipe_ids, "items": items}

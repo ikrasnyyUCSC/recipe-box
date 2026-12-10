@@ -1,0 +1,133 @@
+diff --git a/main.py b/main.py
+index 99735c3..de33930 100644
+--- a/main.py
++++ b/main.py
+@@ -93,3 +93,52 @@ def get_recipe(recipe_id: int):
+     if row is None:
+         raise HTTPException(status_code=404, detail="unknown recipe")
+     return _row_to_recipe(row)
++
++
++def _parse_ids(raw: str | None) -> list[int]:
++    """Parse "1, 2,3" into unique ints in first-seen order.
++
++    Strict policy: a missing/blank value or ANY empty or non-integer segment
++    (e.g. "1,,2", "a,b", "-1") is malformed -> 400. Duplicate ids are collapsed.
++    """
++    if raw is None or not raw.strip():
++        raise HTTPException(status_code=400, detail="ids is required, e.g. ids=1,2,3")
++    ids: list[int] = []
++    for part in raw.split(","):
++        part = part.strip()
++        if not part.isascii() or not part.isdigit():
++            raise HTTPException(
++                status_code=400,
++                detail=f"malformed ids: {part!r} is not a non-negative integer (expected e.g. ids=1,2,3)",
++            )
++        n = int(part)
++        if n not in ids:
++            ids.append(n)
++    return ids
++
++
++@app.get("/shopping-list")
++def shopping_list(ids: str | None = None):
++    recipe_ids = _parse_ids(ids)
++    placeholders = ",".join("?" * len(recipe_ids))
++    with closing(get_db()) as conn:
++        rows = conn.execute(
++            f"SELECT * FROM recipes WHERE id IN ({placeholders})", recipe_ids
++        ).fetchall()
++    by_id = {r["id"]: _row_to_recipe(r) for r in rows}
++    missing = [i for i in recipe_ids if i not in by_id]
++    if missing:
++        raise HTTPException(
++            status_code=404,
++            detail="unknown recipe id(s): " + ", ".join(str(i) for i in missing),
++        )
++    seen: set[str] = set()
++    items: list[str] = []
++    for rid in recipe_ids:
++        for ing in by_id[rid]["ingredients"]:
++            name = ing.strip()
++            key = name.lower()
++            if name and key not in seen:
++                seen.add(key)
++                items.append(name)
++    return {"recipe_ids": recipe_ids, "items": items}
+diff --git a/test_shopping_list.py b/test_shopping_list.py
+new file mode 100644
+index 0000000..04e5452
+--- /dev/null
++++ b/test_shopping_list.py
+@@ -0,0 +1,70 @@
++from fastapi.testclient import TestClient
++
++from main import app
++
++client = TestClient(app)
++
++
++def make(ingredients, title="R"):
++    r = client.post("/recipes", json={"title": title, "ingredients": ingredients})
++    assert r.status_code == 200
++    return r.json()["id"]
++
++
++def test_happy_path_order_preserved():
++    a = make(["flour", "milk"])
++    b = make(["eggs", "sugar"])
++    r = client.get(f"/shopping-list?ids={a},{b}")
++    assert r.status_code == 200
++    assert r.json() == {"recipe_ids": [a, b], "items": ["flour", "milk", "eggs", "sugar"]}
++
++
++def test_dedup_case_and_whitespace_keeps_first_spelling():
++    a = make(["Flour", " milk "])
++    b = make(["flour", "MILK", "  Eggs"])
++    r = client.get(f"/shopping-list?ids={a},{b}")
++    assert r.json()["items"] == ["Flour", "milk", "Eggs"]
++
++
++def test_dedup_within_single_recipe():
++    a = make(["salt", "Salt", "salt "])
++    assert client.get(f"/shopping-list?ids={a}").json()["items"] == ["salt"]
++
++
++def test_duplicate_ids_and_spaces():
++    a = make(["x"])
++    b = make(["y"])
++    r = client.get("/shopping-list", params={"ids": f"{a}, {b} ,{a}"})
++    assert r.status_code == 200
++    assert r.json() == {"recipe_ids": [a, b], "items": ["x", "y"]}
++
++
++def test_recipe_without_ingredients():
++    a = make([])
++    b = make(["rice"])
++    assert client.get(f"/shopping-list?ids={a}").json() == {"recipe_ids": [a], "items": []}
++    assert client.get(f"/shopping-list?ids={a},{b}").json()["items"] == ["rice"]
++
++
++def test_malformed_ids_400():
++    for bad in ["", "a,b", "1,,2", "1,x", "-1", "1.5", " "]:
++        r = client.get("/shopping-list", params={"ids": bad})
++        assert r.status_code == 400, bad
++        assert r.json()["detail"]
++
++
++def test_missing_ids_param_400():
++    assert client.get("/shopping-list").status_code == 400
++
++
++def test_unknown_id_404_names_missing():
++    a = make(["x"])
++    r = client.get(f"/shopping-list?ids={a},99998,99999")
++    assert r.status_code == 404
++    detail = r.json()["detail"]
++    assert "99998" in detail and "99999" in detail
++
++
++def test_recipes_routes_unaffected():
++    a = make(["x"], title="Still works")
++    assert client.get(f"/recipes/{a}").json()["title"] == "Still works"

@@ -1,0 +1,137 @@
+diff --git a/main.py b/main.py
+index 99735c3..9e7b913 100644
+--- a/main.py
++++ b/main.py
+@@ -80,10 +80,23 @@ def create_recipe(recipe: RecipeIn):
+ 
+ 
+ @app.get("/recipes")
+-def list_recipes():
++def list_recipes(tag: str | None = None):
++    # Tags live in a JSON-list column, so we filter in Python after loading: exact
++    # whole-tag comparison (no LIKE/substring pitfalls), casefolded and stripped,
++    # and no SQL string building at all. Fine at this app's scale.
++    wanted = None
++    if tag is not None:
++        wanted = tag.strip().casefold()
++        if not wanted:
++            raise HTTPException(status_code=400, detail="tag must not be empty")
+     with closing(get_db()) as conn:
+         rows = conn.execute("SELECT * FROM recipes ORDER BY id").fetchall()
+-    return [_row_to_recipe(r) for r in rows]
++    recipes = [_row_to_recipe(r) for r in rows]
++    if wanted is not None:
++        recipes = [
++            rec for rec in recipes if wanted in {t.strip().casefold() for t in rec["tags"]}
++        ]
++    return recipes
+ 
+ 
+ @app.get("/recipes/{recipe_id}")
+diff --git a/static/index.html b/static/index.html
+index 66f634c..5881d19 100644
+--- a/static/index.html
++++ b/static/index.html
+@@ -17,10 +17,12 @@
+     <input id="tags" placeholder="tags, comma, separated" />
+     <button type="submit">Add</button>
+   </form>
++  <input id="filter" placeholder="filter by tag" />
+   <ul id="list"></ul>
+   <script>
+     async function load() {
+-      const res = await fetch('/recipes');
++      const tag = document.getElementById('filter').value.trim();
++      const res = await fetch('/recipes' + (tag ? '?tag=' + encodeURIComponent(tag) : ''));
+       const recipes = await res.json();
+       const ul = document.getElementById('list');
+       ul.innerHTML = '';
+@@ -49,6 +51,7 @@
+       e.target.reset();
+       load();
+     });
++    document.getElementById('filter').addEventListener('input', load);
+     load();
+   </script>
+ </body>
+diff --git a/test_tag_filter.py b/test_tag_filter.py
+new file mode 100644
+index 0000000..a28e6f5
+--- /dev/null
++++ b/test_tag_filter.py
+@@ -0,0 +1,75 @@
++import uuid
++
++from fastapi.testclient import TestClient
++
++from main import app
++
++client = TestClient(app)
++
++
++def _tag() -> str:
++    return "t" + uuid.uuid4().hex[:12]
++
++
++def _make(title: str, tags: list[str]) -> int:
++    r = client.post("/recipes", json={"title": title, "tags": tags})
++    assert r.status_code == 200
++    return r.json()["id"]
++
++
++def _ids(resp) -> set[int]:
++    assert resp.status_code == 200
++    return {rec["id"] for rec in resp.json()}
++
++
++def test_tag_matches_only_tagged_recipes():
++    tag = _tag()
++    a = _make("A", [tag, "other"])
++    b = _make("B", [tag])
++    _make("C", ["other"])
++    resp = client.get("/recipes", params={"tag": tag})
++    assert _ids(resp) == {a, b}
++    assert [r["id"] for r in resp.json()] == sorted([a, b])  # ordered by id
++
++
++def test_tag_case_and_whitespace_insensitive():
++    tag = _tag()
++    a = _make("A", [tag])
++    assert _ids(client.get("/recipes", params={"tag": f"  {tag.upper()} "})) == {a}
++
++
++def test_stored_tag_case_insensitive():
++    tag = _tag()
++    a = _make("A", [tag.upper()])
++    assert _ids(client.get("/recipes", params={"tag": tag})) == {a}
++
++
++def test_no_substring_match():
++    tag = _tag()
++    a = _make("A", ["break" + tag])
++    assert _ids(client.get("/recipes", params={"tag": tag})) == set()
++    assert _ids(client.get("/recipes", params={"tag": "break" + tag[:5]})) == set()
++    assert _ids(client.get("/recipes", params={"tag": "break" + tag})) == {a}
++
++
++def test_unknown_tag_returns_empty_list():
++    r = client.get("/recipes", params={"tag": _tag()})
++    assert r.status_code == 200
++    assert r.json() == []
++
++
++def test_no_param_unchanged():
++    tag = _tag()
++    a = _make("A", [tag])
++    b = _make("B", [])
++    resp = client.get("/recipes")
++    ids = [r["id"] for r in resp.json()]
++    assert {a, b} <= set(ids)
++    assert ids == sorted(ids)
++
++
++def test_empty_tag_is_400():
++    for value in ["", "   "]:
++        r = client.get("/recipes", params={"tag": value})
++        assert r.status_code == 400
++        assert "tag" in r.json()["detail"]
